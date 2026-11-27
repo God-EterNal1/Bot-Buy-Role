@@ -1,3 +1,37 @@
+const {
+  Client,
+  GatewayIntentBits,
+  ChannelType,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  EmbedBuilder,
+  REST,
+  Routes,
+  SlashCommandBuilder,
+  UserSelectMenuBuilder,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  PermissionFlagsBits
+} = require("discord.js");
+
+const express = require("express");
+
+// ======================================================
+// 🌐 WEB SERVER
+// ======================================================
+
+const app = express();
+
+app.get("/", (req, res) => {
+  res.send("Bot is Online!");
+});
+
+app.listen(process.env.PORT || 3000, () => {
+  console.log("Web Server is ready.");
+});
+
 import json
 import os
 import re
