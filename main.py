@@ -1,4 +1,3 @@
-
 import os
 import re
 import asyncio
@@ -42,10 +41,16 @@ ADMIN_USER_IDS = {
     if value.strip().isdigit()
 }
 
+# ตั้ง DB_PATH=/var/data/shop.sqlite3 เฉพาะเมื่อ Render Disk
+# ผูกไว้ที่ Mount Path /var/data แล้วเท่านั้น
 DB_PATH = os.getenv("DB_PATH", "data/shop.sqlite3")
 PORT = int(os.getenv("PORT", "10000"))
 
-# ตั้งค่าให้ตรงกับยศจริงใน Discord Server
+
+# =========================================================
+# ROLE TIERS
+# =========================================================
+
 ROLE_TIERS = [
     {
         "price": 399,
@@ -87,9 +92,6 @@ logging.basicConfig(
 )
 
 log = logging.getLogger("fall-in-love-shop")
-
-os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
-
 db_lock = asyncio.Lock()
 
 
@@ -97,7 +99,46 @@ db_lock = asyncio.Lock()
 # DATABASE
 # =========================================================
 
+def prepare_database_path():
+    """
+    เตรียมโฟลเดอร์ฐานข้อมูล
+    หาก DB_PATH ที่กำหนดไว้เขียนไม่ได้ จะใช้ data/shop.sqlite3 แทน
+    """
+
+    global DB_PATH
+
+    try:
+        parent = os.path.dirname(DB_PATH) or "."
+        os.makedirs(parent, exist_ok=True)
+
+        # ตรวจสอบว่าเปิด/สร้างไฟล์ฐานข้อมูลได้จริง
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("SELECT 1")
+
+        log.info("Database path: %s", DB_PATH)
+
+    except (OSError, sqlite3.Error) as exc:
+        fallback_path = "data/shop.sqlite3"
+
+        log.warning(
+            "Cannot use DB_PATH=%s (%s). Falling back to %s",
+            DB_PATH,
+            exc,
+            fallback_path,
+        )
+
+        DB_PATH = fallback_path
+        os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("SELECT 1")
+
+        log.info("Fallback database path: %s", DB_PATH)
+
+
 def init_db():
+    prepare_database_path()
+
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS used_vouchers (
@@ -107,7 +148,6 @@ def init_db():
                 used_at TEXT NOT NULL
             )
         """)
-
         conn.commit()
 
 
@@ -154,7 +194,6 @@ def save_used_voucher(
                     datetime.now(timezone.utc).isoformat(),
                 ),
             )
-
             conn.commit()
             return True
 
@@ -253,9 +292,7 @@ async def check_voucher_status(
                 "message",
                 "ซองเสีย / หมดอายุ / ไม่สามารถรับซองได้",
             )
-
             amount = float(data.get("amount", 0) or 0)
-
             return False, str(message), amount, None
 
         amount = float(data.get("amount", 0) or 0)
@@ -464,7 +501,6 @@ class VoucherModal(Modal):
                 f"แจ้งปัญหา Ticket ได้ที่ > {TICKET_CHANNEL_URL}",
                 ephemeral=True,
             )
-
             return
 
         if self.target_tier:
@@ -489,7 +525,6 @@ class VoucherModal(Modal):
                     f"แจ้งปัญหา Ticket ได้ที่ > {TICKET_CHANNEL_URL}",
                     ephemeral=True,
                 )
-
                 return
 
             matched_tier = self.target_tier
@@ -527,7 +562,6 @@ class VoucherModal(Modal):
                 f"⚠️ {detail_msg}",
                 ephemeral=True,
             )
-
             return
 
         if (
@@ -538,7 +572,6 @@ class VoucherModal(Modal):
                 "กรุณาทำรายการภายในเซิร์ฟเวอร์ของร้าน",
                 ephemeral=True,
             )
-
             return
 
         role = nextcord.utils.get(
@@ -552,7 +585,6 @@ class VoucherModal(Modal):
                 "ในเซิร์ฟเวอร์ กรุณาแจ้งแอดมิน",
                 ephemeral=True,
             )
-
             return
 
         try:
@@ -567,7 +599,6 @@ class VoucherModal(Modal):
                 "กรุณาให้แอดมินเลื่อนยศบอทให้อยู่สูงกว่ายศร้าน",
                 ephemeral=True,
             )
-
             return
 
         except nextcord.HTTPException:
@@ -577,7 +608,6 @@ class VoucherModal(Modal):
                 "❌ Discord ขัดข้องขณะแจกยศ กรุณาติดต่อแอดมิน",
                 ephemeral=True,
             )
-
             return
 
         # บันทึกซองหลังจากแจกยศสำเร็จ
@@ -599,7 +629,6 @@ class VoucherModal(Modal):
                 "กรุณาติดต่อแอดมินเพื่อตรวจสอบ",
                 ephemeral=True,
             )
-
             return
 
         await send_webhook_log(
@@ -664,7 +693,6 @@ class RoleSelectDropdown(Select):
                 "ไม่พบยศที่เลือก",
                 ephemeral=True,
             )
-
             return
 
         await interaction.response.send_modal(
@@ -726,6 +754,21 @@ class ShopView(View):
 
 
 # =========================================================
+# DISCORD BOT
+# =========================================================
+
+intents = nextcord.Intents.default()
+intents.message_content = True
+intents.members = True
+
+bot = commands.Bot(
+    command_prefix="!",
+    intents=intents,
+    case_insensitive=True,
+)
+
+
+# =========================================================
 # DASHBOARD WEB SERVER
 # =========================================================
 
@@ -734,19 +777,22 @@ async def start_health_server():
 
     async def dashboard(_request):
         bot_status = (
-            "ออนไลน์"
+            "🟢 บอทออนไลน์แล้ว!"
             if bot.is_ready()
-            else "กำลังเชื่อมต่อ"
+            else "🟡 บอทกำลังเชื่อมต่อ Discord..."
         )
 
         guild_count = len(bot.guilds)
-
         member_count = sum(
             guild.member_count or 0
             for guild in bot.guilds
         )
 
-        voucher_count, total_amount = get_dashboard_stats()
+        try:
+            voucher_count, total_amount = get_dashboard_stats()
+        except (sqlite3.Error, OSError):
+            log.exception("Cannot read dashboard database")
+            voucher_count, total_amount = 0, 0.0
 
         safe_shop_name = html.escape(SHOP_NAME)
         safe_bot_status = html.escape(bot_status)
@@ -758,15 +804,11 @@ async def start_health_server():
             <meta charset="UTF-8">
             <meta name="viewport"
                   content="width=device-width, initial-scale=1">
-
             <meta http-equiv="refresh" content="30">
-
             <title>{safe_shop_name} Dashboard</title>
 
             <style>
-                * {{
-                    box-sizing: border-box;
-                }}
+                * {{ box-sizing: border-box; }}
 
                 body {{
                     margin: 0;
@@ -804,7 +846,7 @@ async def start_health_server():
                 }}
 
                 .value {{
-                    font-size: 28px;
+                    font-size: 26px;
                     font-weight: bold;
                     color: #e91e63;
                     margin-top: 15px;
@@ -872,8 +914,15 @@ async def start_health_server():
         )
 
     async def health(_request):
+        if bot.is_ready():
+            return web.Response(
+                text="FALL IN LOVE SHOP Bot is online!",
+                status=200,
+            )
+
         return web.Response(
-            text="FALL IN LOVE SHOP Bot is online!"
+            text="Bot is starting...",
+            status=503,
         )
 
     app.router.add_get("/", dashboard)
@@ -890,38 +939,12 @@ async def start_health_server():
 
     await site.start()
 
-    log.info(
-        "Dashboard listening on port %s",
-        PORT,
-    )
+    log.info("Dashboard listening on port %s", PORT)
 
 
 # =========================================================
-# DISCORD BOT
+# BOT EVENTS
 # =========================================================
-
-class ShopBot(commands.Bot):
-
-    async def setup_hook(self):
-        init_db()
-
-        self.add_view(ShopView())
-
-        await start_health_server()
-
-        log.info("Persistent shop buttons registered")
-
-
-intents = nextcord.Intents.default()
-intents.message_content = True
-intents.members = True
-
-bot = ShopBot(
-    command_prefix="!",
-    intents=intents,
-    case_insensitive=True,
-)
-
 
 @bot.event
 async def on_ready():
@@ -984,8 +1007,30 @@ async def role_menu(ctx: commands.Context):
 # START BOT
 # =========================================================
 
-if __name__ == "__main__":
+class ShopBot(commands.Bot):
 
+    async def setup_hook(self):
+        # เตรียมฐานข้อมูลก่อนเริ่มบอท
+        init_db()
+
+        # ลงทะเบียนปุ่มถาวร
+        self.add_view(ShopView())
+
+        # เปิดหน้า Dashboard
+        await start_health_server()
+
+        log.info("Persistent shop buttons registered")
+
+
+# ใช้ ShopBot ที่มี setup_hook สำหรับ Dashboard
+bot = ShopBot(
+    command_prefix="!",
+    intents=intents,
+    case_insensitive=True,
+)
+
+
+if __name__ == "__main__":
     if not BOT_TOKEN:
         raise RuntimeError(
             "BOT_TOKEN is missing. "
