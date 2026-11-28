@@ -1,16 +1,15 @@
 {
   "name": "fall-in-love-shop",
   "version": "1.0.0",
-  "description": "FALL IN LOVE SHOP Discord Bot and Dashboard",
+  "description": "FALL IN LOVE SHOP Discord Bot with Dashboard",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=22"
   },
   "dependencies": {
-    "better-sqlite3": "^11.8.1",
     "discord.js": "^14.19.3",
     "dotenv": "^16.4.7",
     "express": "^4.21.2"
