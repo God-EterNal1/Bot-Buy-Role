@@ -1,5 +1,8 @@
 require("dotenv").config();
 
+const fs = require("fs");
+const path = require("path");
+const express = require("express");
 const {
     Client,
     GatewayIntentBits,
@@ -12,23 +15,19 @@ const {
     TextInputBuilder,
     TextInputStyle,
     Events,
-    PermissionFlagsBits,
+    PermissionsBitField,
 } = require("discord.js");
 
-const express = require("express");
-const Database = require("better-sqlite3");
-const fs = require("fs");
-const path = require("path");
-
 // =========================================================
-// FALL IN LOVE SHOP — JavaScript / Node.js
-// Discord.js + Express Dashboard + SQLite
+// FALL IN LOVE SHOP
+// Node.js + Discord.js + Express Dashboard
 // =========================================================
 
 const SHOP_NAME = process.env.SHOP_NAME || "FALL IN LOVE SHOP";
-const BOT_TOKEN = process.env.BOT_TOKEN || "";
-const WEBHOOK_URL = process.env.WEBHOOK_URL || "";
-const VOUCHER_API_URL = process.env.VOUCHER_API_URL || "";
+const BOT_TOKEN = (process.env.BOT_TOKEN || "").trim();
+const WEBHOOK_URL = (process.env.WEBHOOK_URL || "").trim();
+const VOUCHER_API_URL = (process.env.VOUCHER_API_URL || "").trim();
+
 const TICKET_CHANNEL_URL =
     process.env.TICKET_CHANNEL_URL ||
     "https://discord.com/channels/1575445473525899274/1575453393139277884";
@@ -36,6 +35,9 @@ const TICKET_CHANNEL_URL =
 const GUIDE_IMAGE_URL =
     process.env.GUIDE_IMAGE_URL ||
     "https://cdn.discordapp.com/attachments/889976848581287946/1193140899987865600/Herrscher.of.the.Void.full.2866346.gif";
+
+const ONLINE_NOTICE_CHANNEL_ID =
+    (process.env.ONLINE_NOTICE_CHANNEL_ID || "").trim();
 
 const ADMIN_USER_IDS = new Set(
     (process.env.ADMIN_USER_IDS || "")
@@ -46,18 +48,15 @@ const ADMIN_USER_IDS = new Set(
 
 const PORT = Number(process.env.PORT || 10000);
 
-// ตั้ง DB_PATH=/var/data/shop.sqlite3 เมื่อมี Render Disk
-// และ Mount Path ของ Disk เป็น /var/data
-let DB_PATH = process.env.DB_PATH || "data/shop.sqlite3";
-
-// =========================================================
-// ROLE TIERS
-// =========================================================
+// Persistent Disk path example: DATA_DIR=/var/data
+// Without DATA_DIR, data is stored in ./data
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
+const DB_FILE = path.join(DATA_DIR, "shop.json");
 
 const ROLE_TIERS = [
     {
         price: 399,
-        role_name: "VVIP Dev Unlimited",
+        roleName: "VVIP Dev Unlimited",
         benefits:
             "สิ่งที่จะได้รับ **@VVIP 200 Baht** / **@VIP 100 Baht** / " +
             "**@ยศ แชร์ดิส** และห้อง VIP สำหรับแจกของและพูดคุย " +
@@ -67,14 +66,14 @@ const ROLE_TIERS = [
     },
     {
         price: 200,
-        role_name: "VVIP 200 Baht",
+        roleName: "VVIP 200 Baht",
         benefits:
             "สิ่งที่จะได้รับ **@VIP 100 Baht** / **@ยศ แชร์ดิส** " +
             "และสิทธิ์เข้าห้อง VIP สำหรับแจกของและพูดคุย",
     },
     {
         price: 100,
-        role_name: "VIP 100 Baht",
+        roleName: "VIP 100 Baht",
         benefits:
             "สิ่งที่จะได้รับ **@ยศ แชร์ดิส** " +
             "และสิทธิ์เข้าห้อง VIP สำหรับแจกของและพูดคุย",
@@ -89,86 +88,80 @@ function log(...args) {
     console.log(new Date().toISOString(), ...args);
 }
 
+function logError(...args) {
+    console.error(new Date().toISOString(), ...args);
+}
+
 // =========================================================
-// DATABASE
+// JSON DATABASE
 // =========================================================
 
-let db;
+fs.mkdirSync(DATA_DIR, { recursive: true });
 
-function prepareDatabase() {
+function readDatabase() {
     try {
-        const directory = path.dirname(DB_PATH);
-        fs.mkdirSync(directory, { recursive: true });
+        if (!fs.existsSync(DB_FILE)) {
+            return { usedVouchers: [] };
+        }
 
-        db = new Database(DB_PATH);
-        db.pragma("journal_mode = WAL");
+        const data = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
 
-        log("Database path:", DB_PATH);
+        if (!Array.isArray(data.usedVouchers)) {
+            data.usedVouchers = [];
+        }
+
+        return data;
     } catch (error) {
-        log("Cannot use configured DB_PATH:", error.message);
-        log("Using fallback database: data/shop.sqlite3");
-
-        DB_PATH = "data/shop.sqlite3";
-        fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-
-        db = new Database(DB_PATH);
-        db.pragma("journal_mode = WAL");
+        logError("Cannot read database:", error);
+        return { usedVouchers: [] };
     }
+}
 
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS used_vouchers (
-            code TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
-            amount REAL NOT NULL,
-            used_at TEXT NOT NULL
-        )
-    `);
+function writeDatabase(data) {
+    const tempFile = `${DB_FILE}.tmp`;
+
+    fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), "utf8");
+    fs.renameSync(tempFile, DB_FILE);
 }
 
 function getUsedVoucher(code) {
-    return db
-        .prepare(`
-            SELECT user_id, amount, used_at
-            FROM used_vouchers
-            WHERE code = ?
-        `)
-        .get(code);
+    const database = readDatabase();
+
+    return database.usedVouchers.find(
+        (voucher) => voucher.code === code
+    ) || null;
 }
 
 function saveUsedVoucher(code, userId, amount) {
-    try {
-        db.prepare(`
-            INSERT INTO used_vouchers
-            (code, user_id, amount, used_at)
-            VALUES (?, ?, ?, ?)
-        `).run(
-            code,
-            userId,
-            amount,
-            new Date().toISOString()
-        );
+    const database = readDatabase();
 
-        return true;
-    } catch (error) {
-        if (error.code === "SQLITE_CONSTRAINT_PRIMARYKEY") {
-            return false;
-        }
-
-        throw error;
+    if (database.usedVouchers.some((voucher) => voucher.code === code)) {
+        return false;
     }
+
+    database.usedVouchers.push({
+        code,
+        userId,
+        amount,
+        usedAt: new Date().toISOString(),
+    });
+
+    writeDatabase(database);
+    return true;
 }
 
 function getDashboardStats() {
-    const row = db.prepare(`
-        SELECT
-            COUNT(*) AS voucher_count,
-            COALESCE(SUM(amount), 0) AS total_amount
-        FROM used_vouchers
-    `).get();
+    const database = readDatabase();
+    const vouchers = database.usedVouchers;
+
+    const totalAmount = vouchers.reduce(
+        (total, voucher) => total + Number(voucher.amount || 0),
+        0
+    );
 
     return {
-        voucherCount: row.voucher_count,
-        totalAmount: Number(row.total_amount),
+        voucherCount: vouchers.length,
+        totalAmount,
     };
 }
 
@@ -176,25 +169,18 @@ function getDashboardStats() {
 // TRUE MONEY VOUCHER
 // =========================================================
 
-function extractVoucherCode(url) {
+function extractVoucherCode(voucherUrl) {
     try {
-        const parsed = new URL(url);
+        const parsed = new URL(voucherUrl);
 
         if (
-            !["http:", "https:"].includes(parsed.protocol) ||
             parsed.hostname.toLowerCase() !== "gift.truemoney.com" ||
             !parsed.pathname.startsWith("/campaign/")
         ) {
             return null;
         }
 
-        const code = parsed.searchParams.get("v");
-
-        if (!code || !/^[A-Za-z0-9_-]+$/.test(code)) {
-            return null;
-        }
-
-        return code;
+        return parsed.searchParams.get("v");
     } catch {
         return null;
     }
@@ -218,9 +204,9 @@ async function checkVoucherStatus(voucherUrl, userId) {
         return {
             passed: false,
             detail:
-                `ซองนี้ถูกใช้งานไปแล้ว ` +
-                `(User ID: ${previous.user_id}, เวลา: ${previous.used_at})`,
-            amount: Number(previous.amount),
+                `ซองนี้ถูกใช้งานไปแล้ว (User ID: ${previous.userId}, ` +
+                `เวลา: ${previous.usedAt})`,
+            amount: Number(previous.amount || 0),
             code: null,
         };
     }
@@ -239,9 +225,7 @@ async function checkVoucherStatus(voucherUrl, userId) {
     try {
         const response = await fetch(VOUCHER_API_URL, {
             method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-            },
+            headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
                 voucher_url: voucherUrl,
                 code,
@@ -273,9 +257,10 @@ async function checkVoucherStatus(voucherUrl, userId) {
         if (!data.valid) {
             return {
                 passed: false,
-                detail:
+                detail: String(
                     data.message ||
-                    "ซองเสีย / หมดอายุ / ไม่สามารถรับซองได้",
+                    "ซองเสีย / หมดอายุ / ไม่สามารถรับซองได้"
+                ),
                 amount: Number(data.amount || 0),
                 code: null,
             };
@@ -286,7 +271,7 @@ async function checkVoucherStatus(voucherUrl, userId) {
         if (!Number.isFinite(amount) || amount <= 0) {
             return {
                 passed: false,
-                detail: "API ไม่ได้ส่งยอดเงินที่ถูกต้องกลับมา",
+                detail: "API ตรวจพบซอง แต่ไม่ได้ส่งยอดเงินที่ถูกต้องกลับมา",
                 amount: 0,
                 code: null,
             };
@@ -299,7 +284,7 @@ async function checkVoucherStatus(voucherUrl, userId) {
             code,
         };
     } catch (error) {
-        log("Voucher API error:", error.message);
+        logError("Voucher verifier error:", error);
 
         return {
             passed: false,
@@ -327,7 +312,7 @@ async function sendWebhookLog({
     const embed = new EmbedBuilder()
         .setTitle(`${SHOP_NAME} • แจ้งผลตรวจสอบซองอั่งเปา`)
         .setColor(passed ? 0x2ecc71 : 0xe74c3c)
-        .setTimestamp()
+        .setTimestamp(new Date())
         .addFields(
             {
                 name: "สถานะ",
@@ -336,7 +321,7 @@ async function sendWebhookLog({
             },
             {
                 name: "ผู้ทำรายการ",
-                value: `${user} | ID: ${user.id}`,
+                value: `${user} (ID: ${user.id})`,
                 inline: false,
             },
             {
@@ -375,9 +360,7 @@ async function sendWebhookLog({
     try {
         const response = await fetch(WEBHOOK_URL, {
             method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-            },
+            headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
                 username: `${SHOP_NAME} Logger`,
                 embeds: [embed.toJSON()],
@@ -385,11 +368,11 @@ async function sendWebhookLog({
             signal: AbortSignal.timeout(10000),
         });
 
-        if (![200, 204].includes(response.status)) {
-            log("Webhook returned HTTP", response.status);
+        if (!response.ok) {
+            logError("Webhook returned HTTP", response.status);
         }
     } catch (error) {
-        log("Webhook delivery failed:", error.message);
+        logError("Webhook delivery failed:", error);
     }
 }
 
@@ -404,7 +387,7 @@ function buildPriceEmbed() {
 
     for (const tier of ROLE_TIERS) {
         embed.addFields({
-            name: `ยศ @${tier.role_name} ราคา ${tier.price} บาท`,
+            name: `ยศ @${tier.roleName} ราคา ${tier.price} บาท`,
             value: tier.benefits,
             inline: false,
         });
@@ -426,41 +409,23 @@ function buildPriceEmbed() {
 }
 
 // =========================================================
-// MODAL HELPERS
+// DISCORD CLIENT
 // =========================================================
 
-function createVoucherModal(tierIndex = "none") {
-    const tier =
-        tierIndex === "none" ? null : ROLE_TIERS[Number(tierIndex)];
-
-    const title = tier
-        ? `ซื้อยศ @${tier.role_name} (${tier.price}฿)`
-        : "กรุณากรอกลิงก์ซองอั่งเปา";
-
-    const modal = new ModalBuilder()
-        .setCustomId(`voucher_modal:${tierIndex}`)
-        .setTitle(title.slice(0, 45));
-
-    const voucherInput = new TextInputBuilder()
-        .setCustomId("voucher_url")
-        .setLabel("ลิงก์ซองอั่งเปา TrueMoney")
-        .setPlaceholder("https://gift.truemoney.com/campaign/?v=xxxxxxxx")
-        .setStyle(TextInputStyle.Short)
-        .setRequired(true)
-        .setMaxLength(250);
-
-    modal.addComponents(
-        new ActionRowBuilder().addComponents(voucherInput)
-    );
-
-    return modal;
-}
+const client = new Client({
+    intents: [
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMembers,
+        GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.MessageContent,
+    ],
+});
 
 // =========================================================
-// SHOP BUTTONS
+// SHOP MESSAGE COMPONENTS
 // =========================================================
 
-function createShopRow() {
+function buildShopButtons() {
     return new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId("fall_in_love_topup")
@@ -482,17 +447,17 @@ function createShopRow() {
     );
 }
 
-function createRoleSelectRow() {
+function buildRoleSelectMenu() {
     const menu = new StringSelectMenuBuilder()
         .setCustomId("fall_in_love_role_select")
         .setPlaceholder("เลือกยศที่ต้องการซื้อ...")
         .setMinValues(1)
         .setMaxValues(1)
         .addOptions(
-            ROLE_TIERS.map((tier, index) => ({
-                label: `${tier.role_name} (${tier.price} บาท)`,
-                value: String(index),
-                description: `ซื้อยศ ${tier.role_name} ราคา ${tier.price} บาท`,
+            ROLE_TIERS.map((tier) => ({
+                label: `${tier.roleName} (${tier.price} บาท)`,
+                value: tier.roleName,
+                description: `ซื้อยศ ${tier.roleName} ราคา ${tier.price} บาท`,
                 emoji: "👑",
             }))
         );
@@ -500,244 +465,122 @@ function createRoleSelectRow() {
     return new ActionRowBuilder().addComponents(menu);
 }
 
-// =========================================================
-// DISCORD CLIENT
-// =========================================================
+function buildVoucherModal(tier = null) {
+    const modal = new ModalBuilder()
+        .setCustomId(
+            tier
+                ? `fall_in_love_voucher_${tier.roleName}`
+                : "fall_in_love_voucher_topup"
+        )
+        .setTitle(
+            tier
+                ? `ซื้อยศ ${tier.roleName} (${tier.price}฿)`.slice(0, 45)
+                : "กรุณากรอกลิงก์ซองอั่งเปา"
+        );
 
-const client = new Client({
-    intents: [
-        GatewayIntentBits.Guilds,
-        GatewayIntentBits.GuildMembers,
-        GatewayIntentBits.GuildMessages,
-        GatewayIntentBits.MessageContent,
-    ],
-});
+    const voucherInput = new TextInputBuilder()
+        .setCustomId("voucher_url")
+        .setLabel("ลิงก์ซองอั่งเปา TrueMoney")
+        .setPlaceholder("https://gift.truemoney.com/campaign/?v=xxxxxxxx")
+        .setStyle(TextInputStyle.Short)
+        .setRequired(true)
+        .setMaxLength(250);
 
-// =========================================================
-// DASHBOARD WEB SERVER
-// =========================================================
-
-const app = express();
-
-app.get("/", (_request, response) => {
-    const botStatus = client.isReady()
-        ? "🟢 บอทออนไลน์แล้ว!"
-        : "🟡 บอทกำลังเชื่อมต่อ Discord...";
-
-    const guildCount = client.guilds.cache.size;
-
-    const memberCount = client.guilds.cache.reduce(
-        (total, guild) => total + (guild.memberCount || 0),
-        0
+    modal.addComponents(
+        new ActionRowBuilder().addComponents(voucherInput)
     );
 
-    let voucherCount = 0;
-    let totalAmount = 0;
-
-    try {
-        const stats = getDashboardStats();
-        voucherCount = stats.voucherCount;
-        totalAmount = stats.totalAmount;
-    } catch (error) {
-        log("Dashboard database error:", error.message);
-    }
-
-    const safeShopName = escapeHtml(SHOP_NAME);
-
-    response.status(200).send(`
-        <!DOCTYPE html>
-        <html lang="th">
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1">
-            <meta http-equiv="refresh" content="30">
-            <title>${safeShopName} Dashboard</title>
-            <style>
-                * { box-sizing: border-box; }
-                body {
-                    margin: 0;
-                    min-height: 100vh;
-                    background: #fff1f5;
-                    color: #4a2535;
-                    font-family: Arial, sans-serif;
-                }
-                header {
-                    background: #e91e63;
-                    color: white;
-                    padding: 30px 20px;
-                    text-align: center;
-                }
-                main {
-                    max-width: 1000px;
-                    margin: 30px auto;
-                    padding: 0 20px;
-                }
-                .grid {
-                    display: grid;
-                    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-                    gap: 20px;
-                }
-                .card {
-                    background: white;
-                    padding: 25px;
-                    border-radius: 15px;
-                    box-shadow: 0 4px 15px #00000010;
-                }
-                .value {
-                    font-size: 25px;
-                    font-weight: bold;
-                    color: #e91e63;
-                    margin-top: 15px;
-                }
-                footer {
-                    text-align: center;
-                    padding: 25px;
-                    color: #886875;
-                }
-            </style>
-        </head>
-        <body>
-            <header>
-                <h1>🌸 ${safeShopName}</h1>
-                <p>ระบบจัดการร้านค้าและบอท Discord</p>
-            </header>
-            <main>
-                <h2>Dashboard</h2>
-                <div class="grid">
-                    <div class="card">
-                        <h3>สถานะบอท</h3>
-                        <div class="value">${botStatus}</div>
-                    </div>
-                    <div class="card">
-                        <h3>เซิร์ฟเวอร์ Discord</h3>
-                        <div class="value">${guildCount}</div>
-                    </div>
-                    <div class="card">
-                        <h3>สมาชิกทั้งหมด</h3>
-                        <div class="value">${memberCount.toLocaleString("th-TH")}</div>
-                    </div>
-                    <div class="card">
-                        <h3>ซองที่ใช้แล้ว</h3>
-                        <div class="value">${voucherCount.toLocaleString("th-TH")}</div>
-                    </div>
-                    <div class="card">
-                        <h3>ยอดเงินที่รับแล้ว</h3>
-                        <div class="value">${totalAmount.toLocaleString("th-TH", {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2
-                        })} บาท</div>
-                    </div>
-                </div>
-                <p style="margin-top:30px">ระบบอัปเดตข้อมูลอัตโนมัติทุก 30 วินาที</p>
-            </main>
-            <footer>${safeShopName} • Discord Shop Dashboard</footer>
-        </body>
-        </html>
-    `);
-});
-
-app.get("/health", (_request, response) => {
-    if (client.isReady()) {
-        return response.status(200).send("FALL IN LOVE SHOP Bot is online!");
-    }
-
-    return response.status(503).send("Bot is starting...");
-});
-
-function escapeHtml(value) {
-    return String(value)
-        .replaceAll("&", "&amp;")
-        .replaceAll("<", "&lt;")
-        .replaceAll(">", "&gt;")
-        .replaceAll('"', "&quot;")
-        .replaceAll("'", "&#039;");
+    return modal;
 }
 
-const server = app.listen(PORT, "0.0.0.0", () => {
-    log(`Dashboard listening on port ${PORT}`);
-});
-
 // =========================================================
-// DISCORD EVENTS
+// INTERACTION HANDLER
 // =========================================================
-
-client.once(Events.ClientReady, (readyClient) => {
-    log(`Logged in as ${readyClient.user.tag} (${readyClient.user.id})`);
-    log("FALL IN LOVE SHOP Bot is online!");
-});
 
 client.on(Events.InteractionCreate, async (interaction) => {
     try {
-        // -----------------------------------------
-        // BUTTONS
-        // -----------------------------------------
-
+        // -----------------------------
+        // Shop buttons
+        // -----------------------------
         if (interaction.isButton()) {
             if (interaction.customId === "fall_in_love_topup") {
-                return interaction.showModal(createVoucherModal());
+                await interaction.showModal(buildVoucherModal());
+                return;
             }
 
             if (interaction.customId === "fall_in_love_prices") {
-                return interaction.reply({
+                await interaction.reply({
                     embeds: [buildPriceEmbed()],
-                    components: [createRoleSelectRow()],
+                    components: [buildRoleSelectMenu()],
                     ephemeral: true,
                 });
+                return;
             }
 
             if (interaction.customId === "fall_in_love_contact") {
-                return interaction.reply({
+                await interaction.reply({
                     content: `มีปัญหาอะไรสอบถามได้ที่ช่อง > ${TICKET_CHANNEL_URL}`,
                     ephemeral: true,
                 });
+                return;
             }
         }
 
-        // -----------------------------------------
-        // ROLE DROPDOWN
-        // -----------------------------------------
-
+        // -----------------------------
+        // Role dropdown
+        // -----------------------------
         if (
             interaction.isStringSelectMenu() &&
             interaction.customId === "fall_in_love_role_select"
         ) {
-            const tierIndex = interaction.values[0];
+            const chosen = ROLE_TIERS.find(
+                (tier) => tier.roleName === interaction.values[0]
+            );
 
-            if (!ROLE_TIERS[Number(tierIndex)]) {
-                return interaction.reply({
+            if (!chosen) {
+                await interaction.reply({
                     content: "ไม่พบยศที่เลือก",
                     ephemeral: true,
                 });
+                return;
             }
 
-            return interaction.showModal(createVoucherModal(tierIndex));
+            await interaction.showModal(buildVoucherModal(chosen));
+            return;
         }
 
-        // -----------------------------------------
-        // VOUCHER MODAL
-        // -----------------------------------------
-
+        // -----------------------------
+        // Voucher modal submit
+        // -----------------------------
         if (
             interaction.isModalSubmit() &&
-            interaction.customId.startsWith("voucher_modal:")
+            (
+                interaction.customId === "fall_in_love_voucher_topup" ||
+                interaction.customId.startsWith("fall_in_love_voucher_")
+            )
         ) {
             await interaction.deferReply({ ephemeral: true });
-
-            const tierIndex = interaction.customId.split(":")[1];
-            const targetTier =
-                tierIndex === "none"
-                    ? null
-                    : ROLE_TIERS[Number(tierIndex)];
-
-            if (tierIndex !== "none" && !targetTier) {
-                return interaction.editReply("ไม่พบยศที่เลือก");
-            }
 
             const voucherUrl = interaction.fields
                 .getTextInputValue("voucher_url")
                 .trim();
 
             const user = interaction.user;
+
+            let targetTier = null;
+
+            if (interaction.customId !== "fall_in_love_voucher_topup") {
+                const roleName = interaction.customId.replace(
+                    "fall_in_love_voucher_",
+                    ""
+                );
+
+                targetTier = ROLE_TIERS.find(
+                    (tier) => tier.roleName === roleName
+                ) || null;
+            }
+
+            const selectedRoleName = targetTier?.roleName || null;
 
             const result = await checkVoucherStatus(
                 voucherUrl,
@@ -750,13 +593,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
                     user,
                     statusDetail: result.detail,
                     amount: result.amount,
-                    selectedRole: targetTier?.role_name || null,
+                    selectedRole: selectedRoleName,
                 });
 
-                return interaction.editReply(
+                await interaction.editReply(
                     `❌ **ตรวจสอบซองไม่ผ่าน:** ${result.detail}\n` +
                     `แจ้งปัญหา Ticket ได้ที่ > ${TICKET_CHANNEL_URL}`
                 );
+                return;
             }
 
             let matchedTier = targetTier;
@@ -764,8 +608,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
             if (targetTier) {
                 if (result.amount < targetTier.price) {
                     const detail =
-                        `เลือกซื้อยศ @${targetTier.role_name} ` +
-                        `ราคา ${targetTier.price} บาท ` +
+                        `เลือกซื้อยศ @${targetTier.roleName} ราคา ${targetTier.price} บาท ` +
                         `แต่ซองมียอด ${result.amount} บาท`;
 
                     await sendWebhookLog({
@@ -773,24 +616,23 @@ client.on(Events.InteractionCreate, async (interaction) => {
                         user,
                         statusDetail: detail,
                         amount: result.amount,
-                        selectedRole: targetTier.role_name,
+                        selectedRole: selectedRoleName,
                     });
 
-                    return interaction.editReply(
-                        `⚠️ ${detail}\n` +
-                        `แจ้งปัญหา Ticket ได้ที่ > ${TICKET_CHANNEL_URL}`
+                    await interaction.editReply(
+                        `⚠️ ${detail}\nแจ้งปัญหา Ticket ได้ที่ > ${TICKET_CHANNEL_URL}`
                     );
+                    return;
                 }
             } else {
                 matchedTier = [...ROLE_TIERS]
                     .sort((a, b) => b.price - a.price)
-                    .find((tier) => result.amount >= tier.price);
+                    .find((tier) => result.amount >= tier.price) || null;
             }
 
             if (!matchedTier) {
                 const detail =
-                    `รับซองได้ ${result.amount} บาท ` +
-                    "แต่ยอดไม่ถึงขั้นต่ำของยศ";
+                    `รับซองได้ ${result.amount} บาท แต่ยอดไม่ถึงขั้นต่ำของยศ`;
 
                 await sendWebhookLog({
                     passed: false,
@@ -799,25 +641,37 @@ client.on(Events.InteractionCreate, async (interaction) => {
                     amount: result.amount,
                 });
 
-                return interaction.editReply(`⚠️ ${detail}`);
+                await interaction.editReply(`⚠️ ${detail}`);
+                return;
             }
 
             if (!interaction.guild) {
-                return interaction.editReply(
+                await interaction.editReply(
                     "กรุณาทำรายการภายในเซิร์ฟเวอร์ของร้าน"
                 );
+                return;
             }
 
-            const member = await interaction.guild.members.fetch(user.id);
+            const member = await interaction.guild.members
+                .fetch(user.id)
+                .catch(() => null);
+
+            if (!member) {
+                await interaction.editReply(
+                    "ไม่สามารถค้นหาสมาชิกในเซิร์ฟเวอร์ได้"
+                );
+                return;
+            }
 
             const role = interaction.guild.roles.cache.find(
-                (item) => item.name === matchedTier.role_name
+                (item) => item.name === matchedTier.roleName
             );
 
             if (!role) {
-                return interaction.editReply(
-                    `❌ ไม่พบยศ \`${matchedTier.role_name}\` ในเซิร์ฟเวอร์ กรุณาแจ้งแอดมิน`
+                await interaction.editReply(
+                    `❌ ไม่พบยศ \`${matchedTier.roleName}\` ในเซิร์ฟเวอร์ กรุณาแจ้งแอดมิน`
                 );
+                return;
             }
 
             try {
@@ -826,20 +680,22 @@ client.on(Events.InteractionCreate, async (interaction) => {
                     `${SHOP_NAME} verified purchase`
                 );
             } catch (error) {
+                logError("Could not assign role:", error);
+
                 if (error.code === 50013) {
-                    return interaction.editReply(
-                        "❌ บอทไม่มีสิทธิ์แจกยศ กรุณาเลื่อนยศบอทให้อยู่สูงกว่ายศร้าน"
+                    await interaction.editReply(
+                        "❌ บอทไม่มีสิทธิ์แจกยศ กรุณาให้แอดมินเลื่อนยศบอทให้อยู่สูงกว่ายศร้าน"
+                    );
+                } else {
+                    await interaction.editReply(
+                        "❌ Discord ขัดข้องขณะแจกยศ กรุณาติดต่อแอดมิน"
                     );
                 }
 
-                log("Could not assign role:", error.message);
-
-                return interaction.editReply(
-                    "❌ Discord ขัดข้องขณะแจกยศ กรุณาติดต่อแอดมิน"
-                );
+                return;
             }
 
-            // บันทึกซองหลังแจกยศสำเร็จ
+            // บันทึกซองหลังจากแจกยศสำเร็จ
             const saved = saveUsedVoucher(
                 result.code,
                 user.id,
@@ -847,9 +703,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
             );
 
             if (!saved) {
-                return interaction.editReply(
+                logError("Voucher already claimed:", result.code);
+
+                await interaction.editReply(
                     "⚠️ ระบบพบการทำรายการซ้ำ กรุณาติดต่อแอดมินเพื่อตรวจสอบ"
                 );
+                return;
             }
 
             await sendWebhookLog({
@@ -857,29 +716,186 @@ client.on(Events.InteractionCreate, async (interaction) => {
                 user,
                 statusDetail: "ตรวจสอบซองผ่านและแจกยศสำเร็จ",
                 amount: result.amount,
-                selectedRole: targetTier?.role_name || null,
+                selectedRole: selectedRoleName,
                 grantedRoles: [role.name],
             });
 
-            return interaction.editReply(
+            await interaction.editReply(
                 `✅ เติมเงินสำเร็จ ${result.amount} บาท! ` +
-                `ได้รับยศ **${matchedTier.role_name}** เรียบร้อยแล้ว\n` +
+                `ได้รับยศ **${matchedTier.roleName}** เรียบร้อยแล้ว\n` +
                 `แจ้งปัญหา Ticket ได้ที่ > ${TICKET_CHANNEL_URL}`
             );
         }
     } catch (error) {
-        log("Interaction error:", error);
+        logError("Interaction error:", error);
 
-        if (interaction.deferred || interaction.replied) {
-            await interaction.editReply(
-                "❌ เกิดข้อผิดพลาดในระบบ กรุณาติดต่อแอดมิน"
-            ).catch(() => {});
-        } else {
+        if (interaction.isRepliable() && !interaction.replied && !interaction.deferred) {
             await interaction.reply({
-                content: "❌ เกิดข้อผิดพลาดในระบบ กรุณาติดต่อแอดมิน",
+                content: "เกิดข้อผิดพลาดระหว่างดำเนินการ กรุณาลองใหม่หรือติดต่อแอดมิน",
                 ephemeral: true,
             }).catch(() => {});
+        } else if (interaction.isRepliable() && interaction.deferred) {
+            await interaction.editReply(
+                "เกิดข้อผิดพลาดระหว่างดำเนินการ กรุณาลองใหม่หรือติดต่อแอดมิน"
+            ).catch(() => {});
         }
+    }
+});
+
+// =========================================================
+// DASHBOARD
+// =========================================================
+
+const app = express();
+
+app.get("/", (_req, res) => {
+    const status = client.isReady()
+        ? "🟢 ออนไลน์แล้ว!"
+        : "🟡 กำลังเชื่อมต่อ";
+
+    const guildCount = client.guilds.cache.size;
+
+    const memberCount = client.guilds.cache.reduce(
+        (total, guild) => total + (guild.memberCount || 0),
+        0
+    );
+
+    const { voucherCount, totalAmount } = getDashboardStats();
+
+    res.send(`<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="refresh" content="30">
+    <title>${SHOP_NAME} Dashboard</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            min-height: 100vh;
+            background: #fff1f5;
+            color: #4a2535;
+            font-family: Arial, sans-serif;
+        }
+        header {
+            background: #e91e63;
+            color: white;
+            padding: 30px 20px;
+            text-align: center;
+        }
+        main {
+            max-width: 1000px;
+            margin: 30px auto;
+            padding: 0 20px;
+        }
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 20px;
+        }
+        .card {
+            background: white;
+            padding: 25px;
+            border-radius: 15px;
+            box-shadow: 0 4px 15px #00000010;
+        }
+        .value {
+            font-size: 28px;
+            font-weight: bold;
+            color: #e91e63;
+            margin-top: 15px;
+        }
+        footer {
+            text-align: center;
+            padding: 25px;
+            color: #886875;
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>🌸 ${SHOP_NAME}</h1>
+        <p>ระบบจัดการร้านค้าและบอท Discord</p>
+    </header>
+    <main>
+        <h2>Dashboard</h2>
+        <div class="grid">
+            <div class="card">
+                <h3>สถานะบอท</h3>
+                <div class="value">${status}</div>
+            </div>
+            <div class="card">
+                <h3>เซิร์ฟเวอร์ Discord</h3>
+                <div class="value">${guildCount}</div>
+            </div>
+            <div class="card">
+                <h3>สมาชิกทั้งหมด</h3>
+                <div class="value">${memberCount.toLocaleString("th-TH")}</div>
+            </div>
+            <div class="card">
+                <h3>ซองที่ใช้แล้ว</h3>
+                <div class="value">${voucherCount.toLocaleString("th-TH")}</div>
+            </div>
+            <div class="card">
+                <h3>ยอดเงินที่รับแล้ว</h3>
+                <div class="value">${totalAmount.toLocaleString("th-TH", {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2
+                })} บาท</div>
+            </div>
+        </div>
+        <p style="margin-top:30px">ระบบอัปเดตข้อมูลอัตโนมัติทุก 30 วินาที</p>
+    </main>
+    <footer>${SHOP_NAME} • Discord Shop Dashboard</footer>
+</body>
+</html>`);
+});
+
+app.get("/health", (_req, res) => {
+    if (client.isReady()) {
+        return res.status(200).send(`${SHOP_NAME} Bot is online!`);
+    }
+
+    return res.status(503).send(`${SHOP_NAME} Bot is starting...`);
+});
+
+app.listen(PORT, "0.0.0.0", () => {
+    log(`Dashboard listening on port ${PORT}`);
+});
+
+// =========================================================
+// BOT ONLINE NOTICE
+// =========================================================
+
+let onlineNoticeSent = false;
+
+client.once(Events.ClientReady, async (readyClient) => {
+    log(`🟢 ${SHOP_NAME} บอทออนไลน์แล้ว!`);
+    log(`Logged in as ${readyClient.user.tag} (${readyClient.user.id})`);
+
+    if (onlineNoticeSent) return;
+    onlineNoticeSent = true;
+
+    if (!ONLINE_NOTICE_CHANNEL_ID) {
+        log("ONLINE_NOTICE_CHANNEL_ID is empty; notice will only appear in Render Logs.");
+        return;
+    }
+
+    try {
+        const channel = await readyClient.channels.fetch(
+            ONLINE_NOTICE_CHANNEL_ID
+        );
+
+        if (!channel || !channel.isTextBased()) {
+            logError("Online notice channel not found or is not a text channel.");
+            return;
+        }
+
+        await channel.send(`🟢 **${SHOP_NAME} บอทออนไลน์แล้ว!**`);
+        log(`Online notice sent to channel ${ONLINE_NOTICE_CHANNEL_ID}`);
+    } catch (error) {
+        logError("Could not send online notice:", error);
     }
 });
 
@@ -891,11 +907,13 @@ client.on(Events.MessageCreate, async (message) => {
     if (message.author.bot || !message.guild) return;
     if (message.content.trim().toLowerCase() !== "!role") return;
 
-    const allowed = ADMIN_USER_IDS.size
+    const isAdmin = ADMIN_USER_IDS.size
         ? ADMIN_USER_IDS.has(message.author.id)
-        : message.member.permissions.has(PermissionFlagsBits.ManageGuild);
+        : message.member.permissions.has(
+            PermissionsBitField.Flags.ManageGuild
+        );
 
-    if (!allowed) return;
+    if (!isAdmin) return;
 
     await message.delete().catch(() => {});
 
@@ -903,8 +921,8 @@ client.on(Events.MessageCreate, async (message) => {
         .setTitle(`★ ${SHOP_NAME} ★`)
         .setDescription(
             "| 🌸 ระบบซื้อยศอัตโนมัติ 24 ชั่วโมง ✨\n\n" +
-            "```diff\n+ กดปุ่ม \"เติมเงินซื้อยศ\" เพื่อซื้อยศ\n```\n" +
-            "```diff\n- กดปุ่ม \"ราคายศทั้งหมด\" เพื่อดูราคายศทั้งหมด\n```\n" +
+            '```diff\n+ กดปุ่ม "เติมเงินซื้อยศ" เพื่อซื้อยศ\n```\n' +
+            '```diff\n- กดปุ่ม "ราคายศทั้งหมด" เพื่อดูราคายศทั้งหมด\n```\n' +
             `แจ้งปัญหา Ticket ได้ที่ > ${TICKET_CHANNEL_URL}`
         )
         .setColor(0x2ecc71)
@@ -918,48 +936,16 @@ client.on(Events.MessageCreate, async (message) => {
 
     await message.channel.send({
         embeds: [embed],
-        components: [createShopRow()],
+        components: [buildShopButtons()],
     });
 });
 
 // =========================================================
-// START BOT
+// START
 // =========================================================
 
-async function startBot() {
-    if (!BOT_TOKEN) {
-        throw new Error(
-            "BOT_TOKEN is missing. Set it in Render Environment Variables."
-        );
-    }
-
-    prepareDatabase();
-
-    await client.login(BOT_TOKEN);
+if (!BOT_TOKEN) {
+    throw new Error("BOT_TOKEN is missing. Set it in Render Environment Variables.");
 }
 
-startBot().catch((error) => {
-    log("Bot startup failed:", error);
-    process.exit(1);
-});
-
-// =========================================================
-// GRACEFUL SHUTDOWN
-// =========================================================
-
-async function shutdown() {
-    log("Shutting down...");
-
-    try {
-        client.destroy();
-        if (db) db.close();
-        server.close();
-    } catch (error) {
-        log("Shutdown error:", error.message);
-    }
-
-    process.exit(0);
-}
-
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+client.login(BOT_TOKEN);
